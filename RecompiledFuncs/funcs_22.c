@@ -12822,6 +12822,7 @@ RECOMP_FUNC void func_8009C0BC(uint8_t* rdram, recomp_context* ctx) {
 RECOMP_FUNC void func_8009C0F8(uint8_t* rdram, recomp_context* ctx) {
     uint64_t hi = 0, lo = 0, result = 0;
     int c1cs = 0;
+    tooie_probe(rdram, ctx, 112);
     // 0x8009C0F8: addiu       $sp, $sp, -0x18
     ctx->r29 = ADD32(ctx->r29, -0X18);
     // 0x8009C0FC: sw          $ra, 0x14($sp)

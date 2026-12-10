@@ -58,8 +58,12 @@ def translate_f3dex2(buf,gfx_off):
                 write_cmd(buf,off,0xDF000000,0)
             else:
                 write_cmd(buf,off,0x00000000,0)
-        elif op==0xB9: buf[off]=0xE2
-        elif op==0xBA: buf[off]=0xE3
+        elif op in (0xB9,0xBA):
+            shift=buf[off+2]; length=buf[off+3]
+            if not (1 <= length <= 32 and shift+length <= 32):
+                raise ValueError(f'invalid other-mode field at command {i}')
+            target=0xE2 if op==0xB9 else 0xE3
+            p32(buf,off,(target<<24)|((32-shift-length)<<8)|(length-1))
         elif op==0xBB:
             buf[off]=0xD7
             if buf[off+3]==0x01: buf[off+3]=0x02

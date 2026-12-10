@@ -251,6 +251,245 @@ extern "C" void tooie_boot_pi_raw_start_dma(uint8_t* rdram,
 
 extern "C" void tooie_probe(uint8_t* rdram, recomp_context* ctx, uint32_t id) {
     (void)rdram;
+    static bool bk_house_test_active = false;
+    static uint32_t bk_secondary_asset = 0;
+    // Project A: per-load transplant state.
+    static bool attempted_bk_sm_injection = false;
+    static bool attempted_bk_sm_resb = false;
+    static bool bk_primary_loaded = false;
+    static bool bk_safe_spawn_applied = false;
+    static uint32_t sample_count = 0;
+    static uint32_t bk_previous_loaded_map = 0xFFFFFFFFu;
+    static unsigned bk_load_serial = 0;
+    static float bk_spawn_xyz[3] = {3955.0f, -490.0f, 6484.0f};
+    // Project A: selectable Spiral Mountain mode.
+    static bool bk_sm_bt_selected = false;
+
+    if (id == 112) {
+        // func_8009C0F8(PlayerState*, xyz):
+        // player position SETTER.
+
+        const gpr map_base =
+            static_cast<gpr>(
+                static_cast<int32_t>(0x80130000u)
+            );
+
+        const uint32_t map =
+            static_cast<uint32_t>(
+                MEM_HU(0x2DC2, map_base)
+            );
+
+        if (map != 0x00AFu || !bk_house_test_active || !bk_primary_loaded) {
+            return;
+        }
+
+        // File-triggered capture, independent of the sample limit.
+        if (bk_secondary_asset != 0) {
+            std::FILE* trigger = std::fopen("project-a-dump.arm", "rb");
+            if (trigger != nullptr) {
+                std::fclose(trigger);
+                std::remove("project-a-dump.arm");
+                static unsigned dump_index = 0;
+                char path[160];
+                std::snprintf(path, sizeof(path),
+                    "research/project-a/bk-secondary-live-%u.bin",
+                    dump_index++);
+                constexpr std::size_t size = 0xD5DC;
+                if (bk_secondary_asset >= 0x80000000u &&
+                    bk_secondary_asset <= 0x80800000u - size) {
+                    const gpr base = static_cast<gpr>(
+                        static_cast<int32_t>(bk_secondary_asset));
+                    std::vector<uint8_t> snapshot(size);
+                    for (std::size_t i = 0; i < size; ++i) {
+                        snapshot[i] = MEM_BU(i, base);
+                    }
+                    std::FILE* out = std::fopen(path, "wb");
+                    if (out != nullptr) {
+                        const std::size_t written = std::fwrite(
+                            snapshot.data(), 1, snapshot.size(), out);
+                        std::fclose(out);
+                        std::fprintf(stderr,
+                            "[bkramdump] %s bytes=0x%zX\n", path, written);
+                    } else {
+                        std::fprintf(stderr,
+                            "[bkramdump] FAILED open %s\n", path);
+                    }
+                    std::fflush(stderr);
+                }
+            }
+        }
+
+
+        // Project A: manually triggered blocked-position capture.
+        static unsigned blocked_samples = 0;
+        std::FILE* blocked_trigger =
+            std::fopen("project-a-position.arm", "rb");
+        if (blocked_trigger != nullptr) {
+            std::fclose(blocked_trigger);
+            std::remove("project-a-position.arm");
+            blocked_samples = 16;
+        }
+
+        if (blocked_samples != 0) {
+            const uint32_t self32 = static_cast<uint32_t>(ctx->r4);
+            const uint32_t next32 = static_cast<uint32_t>(ctx->r5);
+            if (self32 >= 0x80000000u && self32 <= 0x807FFF18u &&
+                next32 >= 0x80000000u && next32 <= 0x807FFFF4u) {
+                const uint32_t pos32 =
+                    static_cast<uint32_t>(MEM_W(0xE4, ctx->r4));
+                if (pos32 >= 0x80000000u && pos32 <= 0x807FFFF4u) {
+                    const gpr pos = static_cast<gpr>(
+                        static_cast<int32_t>(pos32));
+                    union PositionBits { uint32_t u; float f; };
+                    PositionBits c[3]{}, n[3]{};
+                    for (unsigned i = 0; i < 3; ++i) {
+                        c[i].u = static_cast<uint32_t>(MEM_W(i * 4, pos));
+                        n[i].u = static_cast<uint32_t>(MEM_W(i * 4, ctx->r5));
+                    }
+                    std::FILE* out = std::fopen(
+                        "research/project-a/bk-blocked-positions.txt", "a");
+                    if (out != nullptr) {
+                        std::fprintf(out,
+                            "[bkposition] sample=%u map=0x%04X "
+                            "current=(%.3f, %.3f, %.3f) "
+                            "requested=(%.3f, %.3f, %.3f)\n",
+                            17u - blocked_samples, map,
+                            c[0].f, c[1].f, c[2].f,
+                            n[0].f, n[1].f, n[2].f);
+                        std::fclose(out);
+                        --blocked_samples;
+                    }
+                }
+            }
+        }
+
+
+
+        if (sample_count >= 64) {
+            return;
+        }
+
+        const gpr self = ctx->r4;
+        const gpr requested = ctx->r5;
+
+        const uint32_t requested32 =
+            static_cast<uint32_t>(requested);
+
+        union FloatBits {
+            uint32_t u;
+            float f;
+        };
+
+        if (requested32 >= 0x80000000u &&
+            requested32 <  0x80800000u) {
+
+            FloatBits nx{}, ny{}, nz{};
+
+            nx.u = static_cast<uint32_t>(
+                MEM_W(0x00, requested)
+            );
+            ny.u = static_cast<uint32_t>(
+                MEM_W(0x04, requested)
+            );
+            nz.u = static_cast<uint32_t>(
+                MEM_W(0x08, requested)
+            );
+
+            // Project A: first playable BK Spiral Mountain spawn test.
+            //
+            // Tooie's normal 0xAF entrance position is:
+            //   (-3601, 283, 2568)
+            //
+            // Replace ONLY that initial placement with BK warp 0x12:
+            // Banjo's House exterior, from setup asset 0x071D.
+
+
+            if (!bk_safe_spawn_applied) {
+
+                FloatBits sx{}, sy{}, sz{};
+
+                sx.f = bk_spawn_xyz[0];
+                sy.f = bk_spawn_xyz[1];
+                sz.f = bk_spawn_xyz[2];
+
+                MEM_W(0x00, requested) = sx.u;
+                MEM_W(0x04, requested) = sy.u;
+                MEM_W(0x08, requested) = sz.u;
+
+                nx = sx;
+                ny = sy;
+                nz = sz;
+
+                bk_safe_spawn_applied = true;
+
+                std::fprintf(
+                    stderr,
+                    "[bkspawn112] replaced Tooie SM entrance "
+                    "with BK spawn=(%.2f, %.2f, %.2f)\n",
+                    nx.f, ny.f, nz.f
+                );
+
+                std::fflush(stderr);
+            }
+
+            const uint32_t current32 =
+                static_cast<uint32_t>(
+                    MEM_W(0xE4, self)
+                );
+
+            if (current32 >= 0x80000000u &&
+                current32 <  0x80800000u) {
+
+                const gpr current =
+                    static_cast<gpr>(
+                        static_cast<int32_t>(current32)
+                    );
+
+                FloatBits cx{}, cy{}, cz{};
+
+                cx.u = static_cast<uint32_t>(
+                    MEM_W(0x00, current)
+                );
+                cy.u = static_cast<uint32_t>(
+                    MEM_W(0x04, current)
+                );
+                cz.u = static_cast<uint32_t>(
+                    MEM_W(0x08, current)
+                );
+
+                std::fprintf(
+                    stderr,
+                    "[playerset112] #%u map=0x%04X "
+                    "self=0x%08X "
+                    "current=(%.2f, %.2f, %.2f) "
+                    "set=(%.2f, %.2f, %.2f)\n",
+                    sample_count,
+                    map,
+                    static_cast<uint32_t>(self),
+                    cx.f, cy.f, cz.f,
+                    nx.f, ny.f, nz.f
+                );
+            } else {
+                std::fprintf(
+                    stderr,
+                    "[playerset112] #%u map=0x%04X "
+                    "self=0x%08X "
+                    "currentPtr=0x%08X "
+                    "set=(%.2f, %.2f, %.2f)\n",
+                    sample_count,
+                    map,
+                    static_cast<uint32_t>(self),
+                    current32,
+                    nx.f, ny.f, nz.f
+                );
+            }
+
+            std::fflush(stderr);
+            sample_count++;
+        }
+
+        return;
+    }
 
     if (id == 111) {
         const gpr state = ctx->r16;
@@ -270,10 +509,10 @@ extern "C" void tooie_probe(uint8_t* rdram, recomp_context* ctx, uint32_t id) {
             static_cast<uint32_t>(ctx->r2)
         );
 
-        static bool attempted_bk_sm_resb = false;
 
-        if (!attempted_bk_sm_resb &&
-            map == 0x018Bu &&
+
+        if (bk_house_test_active && bk_primary_loaded && !attempted_bk_sm_resb &&
+            map == 0x00AFu &&
             resB == 0x1CFAu) {
 
             attempted_bk_sm_resb = true;
@@ -350,6 +589,40 @@ extern "C" void tooie_probe(uint8_t* rdram, recomp_context* ctx, uint32_t id) {
                         MEM_B(i, dst) = bytes[i];
                     }
 
+                    // Test: bind secondary geometry to its own vertices.
+                    const uint32_t gfx_off =
+                        static_cast<uint32_t>(MEM_W(0x0C, dst));
+                    const uint32_t vtx_off =
+                        static_cast<uint32_t>(MEM_W(0x10, dst));
+
+                    if (gfx_off + 24u <= bytes.size() &&
+                        vtx_off + 24u <= bytes.size()) {
+                        const gpr cmd = static_cast<gpr>(
+                            static_cast<int32_t>(asset + gfx_off + 8u));
+                        if (static_cast<uint32_t>(MEM_W(0, cmd)) == 0xD9C0F9FBu &&
+                            static_cast<uint32_t>(MEM_W(4, cmd)) == 0u &&
+                            static_cast<uint32_t>(MEM_W(8, cmd)) == 0xD9FFFFFFu &&
+                            static_cast<uint32_t>(MEM_W(12, cmd)) == 0x00200004u) {
+                            const uint32_t vertex_base =
+                                (asset & 0x1FFFFFFFu) + vtx_off + 0x18u;
+                            MEM_W(0, cmd) = 0xDB060004u;
+                            MEM_W(4, cmd) = vertex_base;
+                            MEM_W(8, cmd) = 0xD9C0F9FBu;
+                            MEM_W(12, cmd) = 0x00200004u;
+                            std::fprintf(stderr,
+                                "[bksegB] bound secondary vertices=0x%08X\n",
+                                vertex_base);
+                        } else {
+                            std::fprintf(stderr,
+                                "[bksegB] SKIPPED unexpected initial commands\n");
+                        }
+                    }
+
+                    bk_secondary_asset = asset;
+
+                    // Project A: omit incompatible secondary mesh/effect metadata.
+                    MEM_W(0x24, dst) = 0;
+
                     // Return the scratch model pointer so gcmapDll
                     // stores it as the loaded resB asset.
                     ctx->r2 =
@@ -385,13 +658,76 @@ extern "C" void tooie_probe(uint8_t* rdram, recomp_context* ctx, uint32_t id) {
         const uint32_t resA =
             static_cast<uint32_t>(MEM_HU(0x5A, state));
 
+        if (id == 106) {
+            const uint32_t from_map = bk_previous_loaded_map;
+            bk_previous_loaded_map = map;
+            ++bk_load_serial;
+            attempted_bk_sm_injection = false;
+            attempted_bk_sm_resb = false;
+            bk_primary_loaded = false;
+            bk_secondary_asset = 0;
+            bk_safe_spawn_applied = false;
+            sample_count = 0;
+            bk_sm_bt_selected = false;
+            if (map == 0x00AFu) {
+                std::FILE* mode_file = std::fopen("project-a-sm.mode", "rb");
+                if (mode_file != nullptr) {
+                    char mode[16]{};
+                    const int fields = std::fscanf(mode_file, "%15s", mode);
+                    std::fclose(mode_file);
+                    if (fields == 1 && std::strcmp(mode, "BK") == 0) {
+                        bk_house_test_active = true;
+                    } else {
+                        // BT or an invalid setting uses the original assets.
+                        bk_sm_bt_selected = true;
+                        bk_house_test_active = false;
+                        if (fields != 1 || std::strcmp(mode, "BT") != 0) {
+                            std::fprintf(stderr,
+                                "[bkmode] invalid setting; using BT\n");
+                        }
+                    }
+                    std::fprintf(stderr,
+                        "[bkmode] next SM load uses %s geometry\n",
+                        bk_sm_bt_selected ? "BT" : "BK");
+                    std::fflush(stderr);
+                }
+            }
+            if (map == 0x00AFu && from_map == 0x00ADu) {
+                // BK setup warp 0x13: external lair arrival.
+                bk_spawn_xyz[0] = 0.0f;
+                bk_spawn_xyz[1] = 1784.0f;
+                bk_spawn_xyz[2] = -3353.0f;
+            } else {
+                // BK setup warp 0x12: external house arrival.
+                bk_spawn_xyz[0] = 3955.0f;
+                bk_spawn_xyz[1] = -490.0f;
+                bk_spawn_xyz[2] = 6484.0f;
+            }
+            std::fprintf(stderr,
+                "[bkload] #%u from=0x%08X to=0x%04X armed=%u "
+                "spawn=(%.2f, %.2f, %.2f)\n",
+                bk_load_serial, from_map, map,
+                bk_house_test_active ? 1u : 0u,
+                bk_spawn_xyz[0], bk_spawn_xyz[1], bk_spawn_xyz[2]);
+            std::fflush(stderr);
+        }
+
         // Project A first BK -> BT live transplant.
         // Inject BK Spiral Mountain opaque model only when Tooie is loading
         // Spiral Mountain's resA.  RAM-only; ROM is untouched.
-        if (id == 107 && map == 0x018Bu && resA == 0x1CF9u) {
-            static bool attempted_bk_sm_injection = false;
+        if (id == 107 && map == 0x00AFu && resA == 0x1CF9u) {
+            if (!bk_house_test_active && !bk_sm_bt_selected) {
+                std::FILE* arm = std::fopen("project-a-house.arm", "rb");
+                if (arm != nullptr) {
+                    std::fclose(arm);
+                    bk_house_test_active = true;
+                    std::fprintf(stderr, "[bkarm] armed SM load\n");
+                    std::fflush(stderr);
+                }
+            }
 
-            if (!attempted_bk_sm_injection) {
+
+            if (bk_house_test_active && !attempted_bk_sm_injection) {
                 attempted_bk_sm_injection = true;
 
                 constexpr const char* candidate_path =
@@ -474,6 +810,8 @@ extern "C" void tooie_probe(uint8_t* rdram, recomp_context* ctx, uint32_t id) {
                                 MEM_B(i, asset_addr) =
                                     bytes[i];
                             }
+
+                            bk_primary_loaded = true;
 
                             std::fprintf(
                                 stderr,
